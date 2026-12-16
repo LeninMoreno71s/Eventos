@@ -1,127 +1,175 @@
-from rest_framework import filters, viewsets, permissions, generics, status, mixins
-from .models import Categoria, Etiqueta, Usuario, Evento
-from .serializers import CategoriaSerializer, EtiquetaSerializer, RegistroSerializer, UsuarioSerializer, EventoSerializer
-from .pagination import PaginacionEstandar
-from django.db.models import ProtectedError
-from rest_framework.exceptions import PermissionDenied
+from drf_spectacular import serializers
+from rest_framework import generics, permissions, status
+from rest_framework.filters import OrderingFilter, SearchFilter
 from rest_framework.response import Response
+from .models import Categoria, Etiqueta, Evento
+from .pagination import EventoPagination
+from .permissions import EsOrganizadorOReadOnly
+from .serializers import CategoriaSerializer, EtiquetaSerializer, EventoSerializer, EventoWriteSerializer, User, UserLiteSerializer
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.contrib.auth.password_validation import validate_password
+from django.contrib.auth import get_user_model
+from rest_framework.views import APIView
+from rest_framework import serializers
 
 
-class CategoriaViewSet(viewsets.ModelViewSet):
-    queryset = Categoria.objects.order_by('nombre')
-    serializer_class = CategoriaSerializer
-    pagination_class = PaginacionEstandar
-    filter_backends = [filters.SearchFilter, filters.OrderingFilter]
-    search_fields = ['nombre']
-    ordering_fields = ['nombre', 'id']
-    ordering = ['nombre']
-
-
-class EtiquetaViewSet(viewsets.ModelViewSet):
-    queryset = Etiqueta.objects.order_by('nombre')
+class EtiquetaListCreateView(generics.ListCreateAPIView):
+    queryset = Etiqueta.objects.all().order_by('nombre')
     serializer_class = EtiquetaSerializer
-    pagination_class = PaginacionEstandar
-    filter_backends = [filters.SearchFilter, filters.OrderingFilter]
-    search_fields = ['nombre']
-    ordering_fields = ['nombre', 'id']
-    ordering = ['nombre']
+    pagination_class = None          
+    
+    def get_permissions(self):
+        if self.request.method == 'GET':
+            return [permissions.AllowAny()]
+        return [permissions.IsAuthenticated()]
 
 
-
-
-class RegistroView(generics.CreateAPIView):
-    serializer_class = RegistroSerializer
-    permission_classes = [permissions.AllowAny]
-
-
-class PerfilView(generics.RetrieveAPIView):
-    serializer_class = UsuarioSerializer
-    permission_classes = [permissions.IsAuthenticated]
-
-    def get_object(self):
-        return self.request.user
-
-
-
-
-# ───────────────────────── Categorías (K1-K5) ─────────────────────────
-class CategoriaViewSet(viewsets.ModelViewSet):
-    queryset = Categoria.objects.order_by("nombre")
-    serializer_class = CategoriaSerializer
-    pagination_class = PaginacionEstandar                     # ← K1: arreglo en raíz
-
-    def destroy(self, request, *args, **kwargs):
-        try:
-            return super().destroy(request, *args, **kwargs)
-        except ProtectedError:
-            return Response(
-                {"detail": "La categoría tiene eventos asociados."},
-                status=status.HTTP_409_CONFLICT,
-            )
-
-
-class EtiquetaViewSet(
-    mixins.ListModelMixin,
-    mixins.CreateModelMixin,
-    viewsets.GenericViewSet,
-):
-    queryset = Etiqueta.objects.order_by("nombre")
-    serializer_class = EtiquetaSerializer
-    pagination_class = PaginacionEstandar                    
-
-
-class EventoViewSet(viewsets.ModelViewSet):
-    serializer_class = EventoSerializer
-    pagination_class = PaginacionEstandar
-    filter_backends = [filters.SearchFilter, filters.OrderingFilter]
-    search_fields = ["titulo", "descripcion", "lugar"]
-    ordering_fields = ["titulo", "id"]
-    ordering = ["titulo"]
+class EventoListCreateView(generics.ListCreateAPIView):
+    pagination_class = EventoPagination
+    filter_backends = [SearchFilter, OrderingFilter]
+    search_fields = ['titulo', 'descripcion', 'lugar']
+    ordering_fields = ['titulo', 'id']
+    ordering = ['titulo']
 
     def get_queryset(self):
-        qs = (
-            Evento.objects.select_related("organizador", "categoria")
-            .prefetch_related("etiquetas")
-        )
+        qs = (Evento.objects
+              .select_related('categoria', 'organizador')
+              .prefetch_related('etiquetas'))
 
-        cat = self.request.query_params.get("categoria")
-        if cat is not None:
+        categoria = self.request.query_params.get('categoria')
+        if categoria is not None:
             try:
-                qs = qs.filter(categoria_id=int(cat))
-            except (TypeError, ValueError):
+                qs = qs.filter(categoria_id=int(categoria))
+            except ValueError:
                 pass
 
-        if (
-            self.request.query_params.get("mios") == "1"
-            and self.request.user.is_authenticated
-        ):
+        if self.request.query_params.get('mios') == '1' and self.request.user.is_authenticated:
             qs = qs.filter(organizador=self.request.user)
-
         return qs
 
-    def perform_create(self, serializer):
-        serializer.save(organizador=self.request.user)
+    def get_serializer_class(self):
+        return EventoWriteSerializer if self.request.method == 'POST' else EventoSerializer
 
-    def perform_update(self, serializer):
-        if serializer.instance.organizador_id != self.request.user.id:
-            raise PermissionDenied("No eres el organizador de este evento.")
-        serializer.save()
+    def get_permissions(self):
+        if self.request.method == 'GET':
+            return [permissions.AllowAny()]
+        return [permissions.IsAuthenticated()]
 
-    def perform_destroy(self, instance):
-        if instance.organizador_id != self.request.user.id:
-            raise PermissionDenied("No eres el organizador de este evento.")
-        instance.delete()
+    def create(self, request, *args, **kwargs):
+        s = self.get_serializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        s.save(organizador=request.user)
+        return Response(EventoSerializer(s.instance).data,
+                        status=status.HTTP_201_CREATED)
 
 
+class EventoDetailView(generics.RetrieveUpdateDestroyAPIView):
+    queryset = (Evento.objects
+                .select_related('categoria', 'organizador')
+                .prefetch_related('etiquetas'))
 
-class RegistroView(generics.CreateAPIView):
-    serializer_class = RegistroSerializer
+    def get_serializer_class(self):
+        if self.request.method in ('PUT', 'PATCH'):
+            return EventoWriteSerializer
+        return EventoSerializer
+
+    def get_permissions(self):
+        if self.request.method == 'GET':
+            return [permissions.AllowAny()]
+        return [permissions.IsAuthenticated(), EsOrganizadorOReadOnly()]
+
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop('partial', False)
+        inst = self.get_object()
+        s = self.get_serializer(inst, data=request.data, partial=partial)
+        s.is_valid(raise_exception=True)
+        s.save()
+        return Response(EventoSerializer(inst).data)
+
+    def destroy(self, request, *args, **kwargs):
+        inst = self.get_object()
+        inst.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class CategoriaListCreateView(generics.ListCreateAPIView):
+    queryset = Categoria.objects.all().order_by('nombre')
+    serializer_class = CategoriaSerializer
+    pagination_class = None          
+    
+    def get_permissions(self):
+        if self.request.method == 'GET':
+            return [permissions.AllowAny()]
+        return [permissions.IsAuthenticated()]
+
+
+class CategoriaDetailView(generics.RetrieveUpdateDestroyAPIView):
+    queryset = Categoria.objects.all()
+    serializer_class = CategoriaSerializer
+
+    def get_permissions(self):
+        if self.request.method == 'GET':
+            return [permissions.AllowAny()]
+        return [permissions.IsAuthenticated()]
+
+    def destroy(self, request, *args, **kwargs):
+        categoria = self.get_object()
+        if categoria.eventos.exists():
+            return Response(
+                {'detail': 'No se puede eliminar una categoría con eventos asociados.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        categoria.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class RegisterSerializer(serializers.Serializer):
+    username = serializers.CharField()
+    email = serializers.EmailField(required=False, allow_blank=True)
+    password = serializers.CharField(write_only=True)
+    password2 = serializers.CharField(write_only=True)
+
+    def validate_username(self, value):
+        if User.objects.filter(username=value).exists():
+            raise serializers.ValidationError(
+                'Este nombre de usuario ya está en uso.'
+            )
+        return value
+
+    def validate(self, attrs):
+        if attrs['password'] != attrs['password2']:
+            raise serializers.ValidationError(
+                {'password2': ['Las contraseñas no coinciden.']}
+            )
+        try:
+            validate_password(attrs['password'])
+        except DjangoValidationError as e:
+            raise serializers.ValidationError(
+                {'password': list(e.messages)}
+            )
+        return attrs 
+
+    def create(self, validated_data):
+        validated_data.pop('password2')
+        return User.objects.create_user(**validated_data)
+
+
+class RegisterView(generics.CreateAPIView):
     permission_classes = [permissions.AllowAny]
+    serializer_class = RegisterSerializer
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = serializer.save()
+        return Response(
+            UserLiteSerializer(user).data,
+            status=status.HTTP_201_CREATED,
+        )
 
 
-class PerfilView(generics.RetrieveAPIView):
-    serializer_class = UsuarioSerializer
+class ProfileView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
-    def get_object(self):
-        return self.request.user    
+    def get(self, request):
+        return Response(UserLiteSerializer(request.user).data)

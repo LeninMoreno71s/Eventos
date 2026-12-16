@@ -1,85 +1,105 @@
-from django.contrib.auth.models import User
-from django.contrib.auth.password_validation import validate_password
+from django.contrib.auth import get_user_model
 from rest_framework import serializers
 
 from .models import Categoria, Etiqueta, Evento
 
+User = get_user_model()
+
 
 class CategoriaSerializer(serializers.ModelSerializer):
-    nombre = serializers.CharField(required=True, allow_blank=False, min_length=1, max_length=100)
-
     class Meta:
         model = Categoria
-        fields = ["id", "nombre"]
+        fields = ['id', 'nombre']
+        read_only_fields = ['id']
 
 
 class EtiquetaSerializer(serializers.ModelSerializer):
-    nombre = serializers.CharField(required=True, allow_blank=False, min_length=1, max_length=50)
-
     class Meta:
         model = Etiqueta
-        fields = ["id", "nombre"]
+        fields = ['id', 'nombre']
+        read_only_fields = ['id']
+
+
+class UserLiteSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = ['id', 'username', 'email']
 
 
 class EventoSerializer(serializers.ModelSerializer):
-    # IDs planos que recibe el cliente
-    categoria = serializers.PrimaryKeyRelatedField(
-        queryset=Categoria.objects.all(),
-        required=False,          # ← porque el contrato E2 lo hace opcional
-        allow_null=True,         # ← porque categoria puede ser null
-    )
-    etiquetas = serializers.PrimaryKeyRelatedField(
-        queryset=Etiqueta.objects.all(),
-        many=True,
-        required=False,
-    )
-
-    # Detalles anidados read-only
-    categoria_detalle = CategoriaSerializer(source="categoria", read_only=True)
-    etiquetas_detalle = EtiquetaSerializer(source="etiquetas", many=True, read_only=True)
-
-    # organizador = username del User, SOLO LECTURA → E2 lo ignora
-    organizador = serializers.SlugRelatedField(slug_field="username", read_only=True)
+    categoria = serializers.IntegerField(source='categoria_id', read_only=True)
+    categoria_detalle = serializers.SerializerMethodField()
+    etiquetas = serializers.PrimaryKeyRelatedField(many=True, read_only=True)
+    etiquetas_detalle = serializers.SerializerMethodField()
+    organizador = serializers.CharField(source='organizador.username')
 
     class Meta:
         model = Evento
         fields = [
-            "id",
-            "titulo",
-            "descripcion",
-            "lugar",
-            "categoria",
-            "categoria_detalle",
-            "etiquetas",
-            "etiquetas_detalle",
-            "organizador",
+            'id', 'titulo', 'descripcion', 'lugar',
+            'categoria', 'categoria_detalle',
+            'etiquetas', 'etiquetas_detalle', 'organizador',
         ]
+        read_only_fields = fields
+
+    def get_categoria_detalle(self, obj):
+        if obj.categoria is None:
+            return None
+        return {'id': obj.categoria.id, 'nombre': obj.categoria.nombre}
+
+    def get_etiquetas_detalle(self, obj):
+        return [{'id': e.id, 'nombre': e.nombre} for e in obj.etiquetas.all()]
 
 
-class UsuarioSerializer(serializers.ModelSerializer):
-    """Solo para /auth/profile (el contrato no lo exige pero el profe lo tenía)."""
-    class Meta:
-        model = User
-        fields = ["id", "username", "email"]
-
-
-class RegistroSerializer(serializers.ModelSerializer):
-    password = serializers.CharField(
-        write_only=True, validators=[validate_password]
+class EventoWriteSerializer(serializers.ModelSerializer):
+    categoria = serializers.PrimaryKeyRelatedField(
+        queryset=Categoria.objects.all(), required=False, allow_null=True
     )
-    password2 = serializers.CharField(write_only=True, label="Confirmar contraseña")
+    etiquetas = serializers.PrimaryKeyRelatedField(
+        queryset=Etiqueta.objects.all(), many=True, required=False
+    )
 
     class Meta:
-        model = User
-        fields = ["id", "username", "email", "password", "password2"]
+        model = Evento
+        fields = ['titulo', 'descripcion', 'lugar', 'categoria', 'etiquetas']
 
-    def validate(self, attrs):
-        if attrs["password"] != attrs["password2"]:
+    def validate_titulo(self, value):
+        v = value.strip()
+        if len(v) < 3:
             raise serializers.ValidationError(
-                {"password2": "Las contraseñas no coinciden."}
+                'El título debe tener al menos 3 caracteres.'
             )
-        return attrs
+        return v
+
+    def validate_descripcion(self, value):
+        v = value.strip()
+        if len(v) < 10:
+            raise serializers.ValidationError(
+                'La descripción debe tener al menos 10 caracteres.'
+            )
+        return v
+
+    def validate_lugar(self, value):
+        v = value.strip()
+        if not v:
+            raise serializers.ValidationError('El lugar es obligatorio.')
+        if len(v) > 150:
+            raise serializers.ValidationError(
+                'El lugar no puede superar 150 caracteres.'
+            )
+        return v
 
     def create(self, validated_data):
-        validated_data.pop("password2")
-        return User.objects.create_user(**validated_data)
+        etiquetas = validated_data.pop('etiquetas', [])
+        evento = Evento.objects.create(**validated_data)
+        evento.etiquetas.set(etiquetas)
+        return evento
+
+    def update(self, instance, validated_data):
+        etiquetas = validated_data.pop('etiquetas', None)
+        for attr, val in validated_data.items():
+            setattr(instance, attr, val)
+        instance.save()
+        if etiquetas is not None:
+            instance.etiquetas.set(etiquetas)
+        return instance
